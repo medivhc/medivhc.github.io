@@ -1,0 +1,869 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>UE5 架构移植 · Three.js WebGPU 麦田联合收割机</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden; background: #141914;
+      font-family: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      color: #f4f6f0; user-select: none;
+    }
+    #canvas-container { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; }
+    canvas { display: block; width: 100%; height: 100%; }
+
+    .hud-panel {
+      background: rgba(14, 20, 17, 0.76);
+      backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+      border: 1px solid rgba(255, 224, 130, 0.24);
+      border-radius: 14px; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.4);
+    }
+
+    #loading-overlay {
+      position: fixed; inset: 0; background: #141914;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
+      z-index: 50; transition: opacity 0.4s ease;
+    }
+    #loading-overlay.hidden { opacity: 0; pointer-events: none; }
+    .spinner {
+      width: 34px; height: 34px; border-radius: 50%;
+      border: 3px solid rgba(255, 224, 130, 0.2); border-top-color: #eab308;
+      animation: spin 0.85s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    #telemetry {
+      position: fixed; top: 12px; left: 12px; padding: 12px 14px;
+      width: 272px; max-width: calc(100vw - 24px); z-index: 20;
+    }
+    .brand-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+    .brand-title { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 700; color: #ffe082; }
+    .status-dot { width: 8px; height: 8px; border-radius: 50%; background: #4ade80; box-shadow: 0 0 8px #4ade80; }
+    .status-dot.paused { background: #f59e0b; box-shadow: 0 0 8px #f59e0b; }
+
+    .badges-row { display: flex; align-items: center; gap: 5px; margin-bottom: 8px; flex-wrap: wrap; }
+    .badge {
+      font-size: 10px; padding: 2px 7px; border-radius: 999px;
+      background: rgba(74, 222, 128, 0.16); color: #86efac; border: 1px solid rgba(74, 222, 128, 0.35); font-weight: 600;
+    }
+    .badge.manual { background: rgba(251, 191, 36, 0.16); color: #fde68a; border-color: rgba(251, 191, 36, 0.4); }
+    .badge.webgpu { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; border-color: rgba(56, 189, 248, 0.45); }
+    .badge.fallback { background: rgba(251, 146, 60, 0.18); color: #fdba74; border-color: rgba(251, 146, 60, 0.45); }
+    .badge.fps { background: rgba(255, 255, 255, 0.08); color: #e2e8f0; border-color: rgba(255, 255, 255, 0.18); font-variant-numeric: tabular-nums; }
+
+    .metrics-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 8px; }
+    .metric-box { background: rgba(255, 255, 255, 0.05); border-radius: 8px; padding: 5px 6px; text-align: center; }
+    .metric-label { font-size: 10px; color: rgba(244, 246, 240, 0.62); }
+    .metric-val { font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; color: #fff; }
+
+    .progress-wrap { display: flex; flex-direction: column; gap: 5px; margin-bottom: 8px; }
+    .bar-row { display: flex; align-items: center; gap: 7px; font-size: 11px; color: rgba(244, 246, 240, 0.82); }
+    .bar-label { width: 52px; flex-shrink: 0; }
+    .bar-track { flex: 1; height: 5px; background: rgba(255, 255, 255, 0.12); border-radius: 999px; overflow: hidden; }
+    .bar-fill { height: 100%; width: 0%; border-radius: 999px; transition: width 0.15s linear; }
+    .bar-fill.harvest { background: linear-gradient(90deg, #65a30d, #eab308); }
+    .bar-fill.grain { background: linear-gradient(90deg, #f59e0b, #fde047); }
+    .bar-pct { width: 32px; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
+
+    .ue5-diag {
+      border-top: 1px solid rgba(255, 255, 255, 0.12);
+      padding-top: 7px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4px 8px;
+      font-size: 10px;
+      color: rgba(226, 232, 240, 0.82);
+      font-variant-numeric: tabular-nums;
+    }
+    .ue5-diag b { color: #fde68a; font-weight: 600; }
+
+    #top-right-tools {
+      position: fixed; top: 12px; right: 12px;
+      display: flex; flex-direction: column; align-items: flex-end; gap: 6px; z-index: 20;
+    }
+    .cam-group { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; padding: 6px; }
+
+    .btn {
+      appearance: none; border: 1px solid rgba(255, 255, 255, 0.16); background: rgba(255, 255, 255, 0.08);
+      color: #f4f6f0; font-size: 11px; font-weight: 600; padding: 6px 10px; border-radius: 9px;
+      cursor: pointer; transition: all 0.16s ease; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
+    }
+    .btn:hover { background: rgba(255, 255, 255, 0.16); border-color: rgba(255, 224, 130, 0.45); }
+    .btn:active { transform: scale(0.96); }
+    .btn.active { background: linear-gradient(135deg, #2e7d32, #388e3c); border-color: #86efac; color: #fff; }
+    .btn.warn-active { background: linear-gradient(135deg, #d97706, #eab308); border-color: #fef08a; color: #1a1e16; }
+    .btn.cyan-active { background: linear-gradient(135deg, #0284c7, #0ea5e9); border-color: #7dd3fc; color: #fff; }
+
+    #control-dock {
+      position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%);
+      padding: 9px 12px; display: flex; flex-wrap: wrap; align-items: center; justify-content: center;
+      gap: 6px; max-width: calc(100vw - 20px); z-index: 20;
+    }
+    .divider { width: 1px; height: 20px; background: rgba(255, 255, 255, 0.16); margin: 0 2px; }
+    .slider-wrap { display: flex; align-items: center; gap: 5px; font-size: 11px; color: rgba(244, 246, 240, 0.88); padding: 0 3px; }
+    input[type="range"] { width: 68px; accent-color: #eab308; cursor: pointer; }
+
+    #manual-pad {
+      position: fixed; right: 14px; bottom: 92px; display: none;
+      grid-template-columns: repeat(3, 42px); grid-template-rows: repeat(2, 42px); gap: 5px; z-index: 20; padding: 7px;
+    }
+    #manual-pad.visible { display: grid; }
+    .pad-btn {
+      width: 42px; height: 42px; border-radius: 9px; border: 1px solid rgba(255, 224, 130, 0.3);
+      background: rgba(255, 255, 255, 0.1); color: #fff; font-size: 15px; font-weight: 700; cursor: pointer;
+    }
+    .pad-btn:active, .pad-btn.pressed { background: rgba(234, 179, 8, 0.45); border-color: #fde047; }
+
+    #toast {
+      position: fixed; top: 68px; left: 50%; transform: translateX(-50%) translateY(-10px);
+      padding: 7px 14px; font-size: 12px; font-weight: 600; color: #fef08a;
+      opacity: 0; pointer-events: none; transition: opacity 0.25s ease, transform 0.25s ease; z-index: 30; white-space: nowrap;
+    }
+    #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+    @media (max-width: 760px) {
+      #telemetry { width: 215px; padding: 9px 10px; }
+      .ue5-diag { grid-template-columns: 1fr; }
+      .divider { display: none; }
+    }
+  </style>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.182.0/build/three.webgpu.js",
+        "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.182.0/build/three.webgpu.js",
+        "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.182.0/build/three.tsl.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="loading-overlay">
+    <div class="spinner"></div>
+    <div id="loading-msg" style="font-size:13px;color:#ffe082;">正在加载 UE5 架构 WebGPU 模块（Nanite / Lumen / Substrate / PCG & Chaos）...</div>
+  </div>
+
+  <div id="canvas-container"></div>
+
+  <div id="telemetry" class="hud-panel">
+    <div class="brand-row">
+      <div class="brand-title">
+        <span id="status-dot" class="status-dot"></span>
+        <span>UE5 × WebGPU 联合收割机</span>
+      </div>
+      <span id="mode-badge" class="badge">自动收割</span>
+    </div>
+
+    <div class="badges-row">
+      <span id="backend-badge" class="badge webgpu">⚡ 初始化中...</span>
+      <span id="fps-badge" class="badge fps">-- FPS</span>
+      <span id="time-badge" class="badge fps">16:48 黄金日落</span>
+    </div>
+
+    <div class="metrics-grid">
+      <div class="metric-box"><div class="metric-label">作业速度</div><div class="metric-val" id="val-speed">0.0 km/h</div></div>
+      <div class="metric-box"><div class="metric-label">已收麦穗</div><div class="metric-val" id="val-stalks">0</div></div>
+      <div class="metric-box"><div class="metric-label">车体麦尘</div><div class="metric-val" id="val-dirt">0%</div></div>
+    </div>
+
+    <div class="progress-wrap">
+      <div class="bar-row">
+        <span class="bar-label">麦田进度</span>
+        <div class="bar-track"><div id="bar-harvest" class="bar-fill harvest"></div></div>
+        <span id="pct-harvest" class="bar-pct">0%</span>
+      </div>
+      <div class="bar-row">
+        <span class="bar-label">粮仓余量</span>
+        <div class="bar-track"><div id="bar-grain" class="bar-fill grain"></div></div>
+        <span id="pct-grain" class="bar-pct">0%</span>
+      </div>
+    </div>
+
+    <div class="ue5-diag">
+      <div>Nanite LOD: <b id="diag-lod">-</b></div>
+      <div>MegaLights: <b id="diag-lights">-</b></div>
+      <div>Chaos 俯仰: <b id="diag-susp">-</b></div>
+      <div>PCG 种子: <b id="diag-pcg">-</b></div>
+    </div>
+  </div>
+
+  <div id="top-right-tools">
+    <div class="hud-panel cam-group">
+      <button class="btn active" data-cam="follow">跟随视角</button>
+      <button class="btn" data-cam="header">割台特写</button>
+      <button class="btn" data-cam="cab">驾驶室</button>
+      <button class="btn" data-cam="top">俯瞰麦田</button>
+      <button class="btn" id="btn-audio">🔇 音效</button>
+    </div>
+  </div>
+
+  <div id="manual-pad" class="hud-panel">
+    <div></div><button class="pad-btn" data-key="up">▲</button><div></div>
+    <button class="pad-btn" data-key="left">◀</button>
+    <button class="pad-btn" data-key="down">▼</button>
+    <button class="pad-btn" data-key="right">▶</button>
+  </div>
+
+  <div id="control-dock" class="hud-panel">
+    <button class="btn active" id="btn-auto">🤖 自动</button>
+    <button class="btn" id="btn-manual">🎮 手动</button>
+    <button class="btn" id="btn-pause">⏸ 暂停</button>
+    <div class="divider"></div>
+    <button class="btn active" id="btn-header">🌾 割台</button>
+    <button class="btn" id="btn-auger">🚜 卸粮</button>
+    <button class="btn" id="btn-explode">🔧 拆解</button>
+    <div class="divider"></div>
+    <div class="slider-wrap">
+      <span>昼夜</span>
+      <input type="range" id="time-slider" min="0" max="24" step="0.1" value="16.8" />
+    </div>
+    <button class="btn" id="btn-lights">💡 作业灯</button>
+    <button class="btn" id="btn-toon">🎨 卡通(Toon)</button>
+    <button class="btn" id="btn-pcg">🌲 重绘PCG</button>
+    <div class="slider-wrap">
+      <span>风力</span>
+      <input type="range" id="wind-slider" min="0" max="2.0" step="0.1" value="0.9" />
+    </div>
+    <button class="btn" id="btn-reset">↺ 重置</button>
+  </div>
+
+  <div id="toast" class="hud-panel"></div>
+
+  <script type="module">
+    import * as THREE from 'three/webgpu';
+    import { getTerrainHeight, createNaniteWheatSystem } from './modules/naniteFoliage.js';
+    import { createLightingSystem } from './modules/lumenMegaLights.js';
+    import { createSubstrateMaterials } from './modules/substrateMaterials.js';
+    import { createPCGWorld, createChaosPhysics } from './modules/pcgWorldAndChaos.js';
+
+    const state = {
+      mode: 'auto',
+      paused: false,
+      headerActive: true,
+      augerDeployed: false,
+      exploded: false,
+      toonMode: false,
+      forceLightsOn: false,
+      cameraMode: 'follow',
+      timeOfDay: 16.8,
+      windStrength: 0.9,
+      audioEnabled: false,
+      grainFill: 0,
+      dirtLevel: 0,
+      pcgSeed: 202611,
+      headerLift: 0,
+      augerAngle: 0,
+      explodeFactor: 0,
+    };
+
+    const keys = { up: false, down: false, left: false, right: false };
+    const FIELD_W = 84, FIELD_D = 84, HEADER_WIDTH = 7.4;
+
+    // Web Audio 合成柴油引擎与脱粒音效
+    let audioCtx = null, engineGain = null, engineOsc = null, thresherGain = null;
+    function initAudio() {
+      if (audioCtx) return;
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      audioCtx = new AC();
+      engineOsc = audioCtx.createOscillator();
+      engineOsc.type = 'sawtooth';
+      engineOsc.frequency.value = 46;
+      const lp = audioCtx.createBiquadFilter();
+      lp.type = 'lowpass'; lp.frequency.value = 140;
+      engineGain = audioCtx.createGain(); engineGain.gain.value = 0;
+      engineOsc.connect(lp); lp.connect(engineGain); engineGain.connect(audioCtx.destination);
+      engineOsc.start();
+
+      const buf = audioCtx.createBuffer(1, audioCtx.sampleRate * 2, audioCtx.sampleRate);
+      const out = buf.getChannelData(0);
+      for (let i = 0; i < out.length; i++) out[i] = Math.random() * 2 - 1;
+      const wn = audioCtx.createBufferSource(); wn.buffer = buf; wn.loop = true;
+      const bp = audioCtx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 650;
+      thresherGain = audioCtx.createGain(); thresherGain.gain.value = 0;
+      wn.connect(bp); bp.connect(thresherGain); thresherGain.connect(audioCtx.destination);
+      wn.start();
+    }
+
+    function updateAudio(speedAbs, cutting) {
+      if (!audioCtx || !engineGain || !thresherGain) return;
+      const now = audioCtx.currentTime;
+      if (!state.audioEnabled || state.paused) {
+        engineGain.gain.setTargetAtTime(0, now, 0.12);
+        thresherGain.gain.setTargetAtTime(0, now, 0.12);
+        return;
+      }
+      engineOsc.frequency.setTargetAtTime(42 + speedAbs * 3.5 + (state.headerActive ? 10 : 0), now, 0.1);
+      engineGain.gain.setTargetAtTime(0.055, now, 0.15);
+      thresherGain.gain.setTargetAtTime(cutting ? 0.03 : (state.headerActive ? 0.01 : 0.002), now, 0.15);
+    }
+
+    function createTerrainMesh(width, depth, segs, texture, yOffset = 0) {
+      const geo = new THREE.PlaneGeometry(width, depth, segs, segs);
+      geo.rotateX(-Math.PI / 2);
+      const pos = geo.attributes.position;
+      for (let i = 0; i < pos.count; i++) {
+        const x = pos.getX(i), z = pos.getZ(i);
+        pos.setY(i, getTerrainHeight(x, z) + yOffset);
+      }
+      geo.computeVertexNormals();
+      const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ map: texture, roughness: 0.96 }));
+      mesh.receiveShadow = true;
+      return mesh;
+    }
+
+    function createProceduralTexture(baseHex, stripe, speckles, repeat) {
+      const canvas = document.createElement('canvas');
+      canvas.width = 256; canvas.height = 256;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = baseHex; ctx.fillRect(0, 0, 256, 256);
+      if (stripe) {
+        for (let x = 0; x < 256; x += 12) {
+          ctx.fillStyle = x % 24 === 0 ? 'rgba(48,34,18,0.34)' : 'rgba(155,118,70,0.2)';
+          ctx.fillRect(x, 0, 6, 256);
+        }
+      }
+      for (let i = 0; i < speckles; i++) {
+        ctx.fillStyle = Math.random() > 0.5 ? 'rgba(40,30,16,0.26)' : 'rgba(180,148,92,0.22)';
+        ctx.fillRect(Math.random() * 256, Math.random() * 256, 2, 3);
+      }
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.wrapS = THREE.RepeatWrapping; tex.wrapT = THREE.RepeatWrapping;
+      tex.repeat.set(repeat, repeat);
+      return tex;
+    }
+
+    async function bootstrap() {
+      const container = document.getElementById('canvas-container');
+      const loadingOverlay = document.getElementById('loading-overlay');
+      const loadingMsg = document.getElementById('loading-msg');
+      const backendBadge = document.getElementById('backend-badge');
+      const fpsBadge = document.getElementById('fps-badge');
+      const timeBadge = document.getElementById('time-badge');
+
+      const scene = new THREE.Scene();
+      const camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.2, 520);
+
+      const renderer = new THREE.WebGPURenderer({ antialias: true });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.shadowMap.enabled = true;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = 1.04;
+      container.appendChild(renderer.domElement);
+
+      try {
+        await renderer.init();
+      } catch (err) {
+        loadingMsg.textContent = 'WebGPU/WebGL2 初始化失败：' + (err?.message || err);
+        return;
+      }
+
+      const isWebGPU = Boolean(renderer.backend && renderer.backend.isWebGPUBackend);
+      backendBadge.textContent = isWebGPU ? '⚡ WebGPU 加速' : 'WebGL2 回退';
+      backendBadge.className = 'badge ' + (isWebGPU ? 'webgpu' : 'fallback');
+
+      // 1. Mesh Terrain 3D 起伏地表
+      scene.add(createTerrainMesh(340, 340, 110, createProceduralTexture('#5d6b34', false, 2400, 32), -0.05));
+      scene.add(createTerrainMesh(FIELD_W + 6, FIELD_D + 6, 64, createProceduralTexture('#725636', true, 3200, 20), 0.0));
+
+      // 2. 初始化 4 大 UE5 模块
+      const naniteWheat = createNaniteWheatSystem(scene, {
+        fieldWidth: FIELD_W, fieldDepth: FIELD_D, cols: 160, rows: 160, windStrength: state.windStrength,
+      });
+      const substrate = createSubstrateMaterials();
+      const { materials: M } = substrate;
+      const pcgWorld = createPCGWorld(scene, getTerrainHeight, { fieldWidth: FIELD_W, fieldDepth: FIELD_D, seed: state.pcgSeed });
+      const chaosPhysics = createChaosPhysics(scene, getTerrainHeight);
+
+      // 3. 组装联合收割机（使用 Substrate 多层材质库）
+      const harvester = new THREE.Group();
+      scene.add(harvester);
+      const lighting = createLightingSystem(scene, harvester, { forwardSign: 1 });
+
+      const assemblies = [];
+      function registerAssembly(group, explodeOffset) {
+        harvester.add(group);
+        assemblies.push({ group, basePos: new THREE.Vector3(), explodeOffset });
+        return group;
+      }
+
+      function createAgTire(radius, width) {
+        const w = new THREE.Group();
+        const tire = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, width, 24), M.rubber);
+        tire.rotation.z = Math.PI / 2; tire.castShadow = true; w.add(tire);
+        const lugGeo = new THREE.BoxGeometry(width * 0.92, radius * 0.11, radius * 0.15);
+        for (let i = 0; i < 16; i++) {
+          const a = (i / 16) * Math.PI * 2;
+          const lug = new THREE.Mesh(lugGeo, M.rubber);
+          lug.position.set(0, Math.cos(a) * radius, Math.sin(a) * radius);
+          lug.rotation.x = a; w.add(lug);
+        }
+        const rim = new THREE.Mesh(new THREE.CylinderGeometry(radius * 0.56, radius * 0.56, width + 0.06, 18), M.yellowPaint);
+        rim.rotation.z = Math.PI / 2; w.add(rim);
+        const hub = new THREE.Mesh(new THREE.CylinderGeometry(radius * 0.22, radius * 0.22, width + 0.14, 12), M.darkMetal);
+        hub.rotation.z = Math.PI / 2; w.add(hub);
+        return w;
+      }
+
+      // 底盘与轮胎
+      const chassisAsm = registerAssembly(new THREE.Group(), new THREE.Vector3(0, -1.6, 0));
+      [-1.1, 1.1].forEach((bx) => {
+        const beam = new THREE.Mesh(new THREE.BoxGeometry(0.35, 0.4, 6.2), M.darkMetal);
+        beam.position.set(bx, 1.15, -0.3); beam.castShadow = true; chassisAsm.add(beam);
+      });
+      const wheelFL = createAgTire(1.05, 0.78); wheelFL.position.set(-1.82, 1.05, 1.55); chassisAsm.add(wheelFL);
+      const wheelFR = createAgTire(1.05, 0.78); wheelFR.position.set(1.82, 1.05, 1.55); chassisAsm.add(wheelFR);
+      const steerPivotRL = new THREE.Group(); steerPivotRL.position.set(-1.55, 0.72, -2.55);
+      const wheelRL = createAgTire(0.72, 0.54); steerPivotRL.add(wheelRL); chassisAsm.add(steerPivotRL);
+      const steerPivotRR = new THREE.Group(); steerPivotRR.position.set(1.55, 0.72, -2.55);
+      const wheelRR = createAgTire(0.72, 0.54); steerPivotRR.add(wheelRR); chassisAsm.add(steerPivotRR);
+
+      // 机身与粮仓
+      const bodyAsm = registerAssembly(new THREE.Group(), new THREE.Vector3(0, 1.1, 0));
+      const mainHull = new THREE.Mesh(new THREE.BoxGeometry(2.75, 2.15, 5.9), M.greenPaint);
+      mainHull.position.set(0, 2.38, -0.55); mainHull.castShadow = true; mainHull.receiveShadow = true; bodyAsm.add(mainHull);
+      [-1.39, 1.39].forEach((sx) => {
+        const stripe = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.34, 5.7), M.yellowPaint);
+        stripe.position.set(sx, 2.55, -0.55); bodyAsm.add(stripe);
+      });
+      const wallF = new THREE.Mesh(new THREE.BoxGeometry(2.8, 0.75, 0.12), M.greenPaint); wallF.position.set(0, 3.75, 1.0); bodyAsm.add(wallF);
+      const wallB = wallF.clone(); wallB.position.z = -1.7; bodyAsm.add(wallB);
+      const wallL = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.75, 2.82), M.greenPaint); wallL.position.set(-1.34, 3.75, -0.35); bodyAsm.add(wallL);
+      const wallR = wallL.clone(); wallR.position.x = 1.34; bodyAsm.add(wallR);
+      const grainPile = new THREE.Mesh(new THREE.ConeGeometry(1.55, 0.85, 4), M.grain);
+      grainPile.rotation.y = Math.PI / 4; grainPile.scale.set(1.15, 0.15, 1.15); grainPile.position.set(0, 3.45, -0.35); bodyAsm.add(grainPile);
+
+      const exhaustPipe = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.12, 1.5, 10), M.darkMetal);
+      exhaustPipe.position.set(0.85, 4.4, -2.85); bodyAsm.add(exhaustPipe);
+      const exhaustTip = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.1, 0.35, 10), M.chrome);
+      exhaustTip.position.set(0.95, 5.15, -2.95); exhaustTip.rotation.z = -0.5; bodyAsm.add(exhaustTip);
+
+      // 驾驶室
+      const cabAsm = registerAssembly(new THREE.Group(), new THREE.Vector3(0, 2.4, 2.0));
+      const cabFloor = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.25, 2.0), M.darkMetal); cabFloor.position.set(0, 2.45, 2.35); cabAsm.add(cabFloor);
+      const cabGlass = new THREE.Mesh(new THREE.BoxGeometry(1.96, 1.55, 1.85), M.glass); cabGlass.position.set(0, 3.35, 2.4); cabAsm.add(cabGlass);
+      [[-0.98, 3.35, 3.32], [0.98, 3.35, 3.32], [-0.98, 3.35, 1.48], [0.98, 3.35, 1.48]].forEach(([px, py, pz]) => {
+        const p = new THREE.Mesh(new THREE.BoxGeometry(0.11, 1.62, 0.11), M.darkMetal); p.position.set(px, py, pz); cabAsm.add(p);
+      });
+      const cabRoof = new THREE.Mesh(new THREE.BoxGeometry(2.28, 0.22, 2.35), M.greenPaint); cabRoof.position.set(0, 4.22, 2.48); cabRoof.castShadow = true; cabAsm.add(cabRoof);
+      for (let i = 0; i < 4; i++) {
+        const lamp = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.12, 0.08), M.headlight);
+        lamp.position.set(-0.78 + i * 0.52, 4.2, 3.66); cabAsm.add(lamp);
+      }
+      [-0.92, 0.92].forEach((bx) => {
+        const b = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.13, 0.24, 12), M.beacon);
+        b.position.set(bx, 4.44, 2.85); cabAsm.add(b);
+      });
+
+      // 倾斜过桥
+      const feederAsm = registerAssembly(new THREE.Group(), new THREE.Vector3(0, 0.3, 2.2));
+      const feederPivot = new THREE.Group(); feederPivot.position.set(0, 1.85, 2.2); feederAsm.add(feederPivot);
+      const feederBox = new THREE.Mesh(new THREE.BoxGeometry(1.55, 0.88, 2.35), M.darkMetal);
+      feederBox.position.set(0, -0.35, 1.15); feederBox.rotation.x = 0.28; feederBox.castShadow = true; feederPivot.add(feederBox);
+      [-0.65, 0.65].forEach((hx) => {
+        const cyl = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 1.45, 10), M.chrome);
+        cyl.position.set(hx, -0.68, 0.85); cyl.rotation.x = -0.45; feederPivot.add(cyl);
+      });
+
+      // 割台
+      const headerAsm = registerAssembly(new THREE.Group(), new THREE.Vector3(0, 0.1, 4.4));
+      const headerLiftGroup = new THREE.Group(); headerLiftGroup.position.set(0, 0.58, 4.45); headerAsm.add(headerLiftGroup);
+      const headerBack = new THREE.Mesh(new THREE.BoxGeometry(HEADER_WIDTH, 1.05, 0.18), M.greenPaint);
+      headerBack.position.set(0, 0.48, -0.45); headerBack.castShadow = true; headerLiftGroup.add(headerBack);
+      const headerFloor = new THREE.Mesh(new THREE.BoxGeometry(HEADER_WIDTH, 0.12, 1.35), M.darkMetal);
+      headerFloor.position.set(0, 0.02, 0.15); headerLiftGroup.add(headerFloor);
+      [-1, 1].forEach((s) => {
+        const sp = new THREE.Mesh(new THREE.BoxGeometry(0.16, 1.1, 1.45), M.yellowPaint); sp.position.set(s * HEADER_WIDTH / 2, 0.48, 0.12); headerLiftGroup.add(sp);
+        const dc = new THREE.Mesh(new THREE.ConeGeometry(0.24, 1.35, 8), M.yellowPaint); dc.rotation.x = Math.PI / 2; dc.position.set(s * HEADER_WIDTH / 2, 0.18, 1.35); headerLiftGroup.add(dc);
+      });
+
+      const cutterBar = new THREE.Group(); cutterBar.position.set(0, 0.05, 0.86);
+      cutterBar.add(new THREE.Mesh(new THREE.BoxGeometry(HEADER_WIDTH - 0.1, 0.05, 0.14), M.chrome));
+      const toothGeo = new THREE.ConeGeometry(0.075, 0.22, 3);
+      for (let tx = -HEADER_WIDTH / 2 + 0.2; tx <= HEADER_WIDTH / 2 - 0.2; tx += 0.26) {
+        const tooth = new THREE.Mesh(toothGeo, M.chrome); tooth.rotation.x = Math.PI / 2; tooth.position.set(tx, 0, 0.12); cutterBar.add(tooth);
+      }
+      headerLiftGroup.add(cutterBar);
+
+      const intakeAuger = new THREE.Group(); intakeAuger.position.set(0, 0.42, -0.02);
+      const augerDrum = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, HEADER_WIDTH - 0.3, 16), M.darkMetal);
+      augerDrum.rotation.z = Math.PI / 2; intakeAuger.add(augerDrum);
+      const finGeo = new THREE.BoxGeometry(0.06, 0.36, 0.36);
+      for (let i = 0; i < 24; i++) {
+        const t = i / 23 - 0.5, ang = i * 0.72 * (t < 0 ? 1 : -1);
+        const fin = new THREE.Mesh(finGeo, M.yellowPaint);
+        fin.position.set(t * (HEADER_WIDTH - 0.6), Math.sin(ang) * 0.22, Math.cos(ang) * 0.22);
+        fin.rotation.x = ang; fin.rotation.y = t < 0 ? 0.45 : -0.45; intakeAuger.add(fin);
+      }
+      headerLiftGroup.add(intakeAuger);
+
+      const pickupReel = new THREE.Group(); pickupReel.position.set(0, 1.02, 0.92);
+      const reelShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, HEADER_WIDTH + 0.12, 10), M.darkMetal);
+      reelShaft.rotation.z = Math.PI / 2; pickupReel.add(reelShaft);
+      for (let b = 0; b < 6; b++) {
+        const a = (b / 6) * Math.PI * 2;
+        const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.028, HEADER_WIDTH - 0.15, 8), M.yellowPaint);
+        bar.rotation.z = Math.PI / 2; bar.position.set(0, Math.cos(a) * 0.58, Math.sin(a) * 0.58);
+        pickupReel.add(bar);
+      }
+      headerLiftGroup.add(pickupReel);
+
+      // 折叠式卸粮筒
+      const augerAsm = registerAssembly(new THREE.Group(), new THREE.Vector3(-2.6, 1.5, 0));
+      const augerPivot = new THREE.Group(); augerPivot.position.set(-1.35, 3.65, -0.4); augerAsm.add(augerPivot);
+      augerPivot.add(new THREE.Mesh(new THREE.SphereGeometry(0.28, 12, 12), M.yellowPaint));
+      const augerTube = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.21, 5.4, 14), M.greenPaint);
+      augerTube.rotation.x = Math.PI / 2 - 0.14; augerTube.position.set(0, 0.38, -2.65); augerTube.castShadow = true; augerPivot.add(augerTube);
+      const augerSpout = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.13, 0.65, 12), M.yellowPaint);
+      augerSpout.position.set(0, 0.56, -5.32); augerSpout.rotation.x = 0.25; augerPivot.add(augerSpout);
+      const augerTipMarker = new THREE.Object3D(); augerTipMarker.position.set(0, 0.22, -5.38); augerPivot.add(augerTipMarker);
+
+      // 尾部抛撒器
+      const rearAsm = registerAssembly(new THREE.Group(), new THREE.Vector3(0, 0.2, -2.6));
+      const rearHood = new THREE.Mesh(new THREE.BoxGeometry(2.55, 1.4, 0.85), M.greenPaint);
+      rearHood.position.set(0, 2.2, -3.72); rearHood.rotation.x = 0.22; rearHood.castShadow = true; rearAsm.add(rearHood);
+      [-1.05, 1.05].forEach((rx) => {
+        const refl = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.18, 0.08), M.warningRed);
+        refl.position.set(rx, 2.65, -4.16); rearAsm.add(refl);
+      });
+      const createSpreader = () => {
+        const d = new THREE.Group();
+        d.add(new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.42, 0.05, 12), M.darkMetal));
+        for (let i = 0; i < 4; i++) {
+          const v = new THREE.Mesh(new THREE.BoxGeometry(0.72, 0.08, 0.04), M.yellowPaint);
+          v.rotation.y = (i / 4) * Math.PI; v.position.y = -0.05; d.add(v);
+        }
+        return d;
+      };
+      const spreaderL = createSpreader(); spreaderL.position.set(-0.55, 1.25, -3.95); rearAsm.add(spreaderL);
+      const spreaderR = createSpreader(); spreaderR.position.set(0.55, 1.25, -3.95); rearAsm.add(spreaderR);
+
+      // 秸秆带
+      const MAX_WINDROWS = 1400;
+      const windrowMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1.15, 0.14, 0.95), new THREE.MeshLambertMaterial({ color: 0xd9b86c }), MAX_WINDROWS);
+      windrowMesh.count = 0; windrowMesh.receiveShadow = true; scene.add(windrowMesh);
+      let windrowCount = 0;
+      const lastWindrowPos = new THREE.Vector3(999, 0, 999);
+      const wDummy = new THREE.Object3D();
+      function dropWindrow(pos, yaw) {
+        if (windrowCount >= MAX_WINDROWS || pos.distanceToSquared(lastWindrowPos) < 0.72) return;
+        lastWindrowPos.copy(pos);
+        wDummy.position.set(pos.x, getTerrainHeight(pos.x, pos.z) + 0.07, pos.z);
+        wDummy.rotation.set(0, yaw + (Math.random() - 0.5) * 0.18, 0);
+        wDummy.scale.set(0.95, 1, 1); wDummy.updateMatrix();
+        windrowMesh.setMatrixAt(windrowCount++, wDummy.matrix);
+        windrowMesh.count = windrowCount;
+        windrowMesh.instanceMatrix.needsUpdate = true;
+      }
+
+      // 路径与运动学
+      const vehicle = { pos: new THREE.Vector3(-34, 0, -34), yaw: 0, speed: 0, steer: 0 };
+      const autoWaypoints = [];
+      let dir = 1;
+      for (let x = -FIELD_W / 2 + 4.2; x <= FIELD_W / 2 - 4.2; x += HEADER_WIDTH - 0.75) {
+        if (dir === 1) autoWaypoints.push(new THREE.Vector3(x, 0, -FIELD_D / 2 + 4.5), new THREE.Vector3(x, 0, FIELD_D / 2 - 4.5));
+        else autoWaypoints.push(new THREE.Vector3(x, 0, FIELD_D / 2 - 4.5), new THREE.Vector3(x, 0, -FIELD_D / 2 + 4.5));
+        dir *= -1;
+      }
+      let wpIdx = 1;
+      function resetHarvester() {
+        vehicle.pos.set(autoWaypoints[0].x, 0, autoWaypoints[0].z - 3.5);
+        vehicle.yaw = 0; vehicle.speed = 0; vehicle.steer = 0; wpIdx = 1;
+        state.grainFill = 0; state.dirtLevel = 0;
+        windrowCount = 0; windrowMesh.count = 0; lastWindrowPos.set(999, 0, 999);
+      }
+      resetHarvester();
+
+      // 相机控制
+      const camCtrl = { theta: 0.65, phi: 0.42, distance: 16.0, dragging: false, lastX: 0, lastY: 0, target: new THREE.Vector3(), desired: new THREE.Vector3() };
+      const domEl = renderer.domElement;
+      domEl.addEventListener('pointerdown', (e) => { camCtrl.dragging = true; camCtrl.lastX = e.clientX; camCtrl.lastY = e.clientY; });
+      window.addEventListener('pointerup', () => { camCtrl.dragging = false; });
+      window.addEventListener('pointermove', (e) => {
+        if (!camCtrl.dragging) return;
+        camCtrl.theta -= (e.clientX - camCtrl.lastX) * 0.0065;
+        camCtrl.phi = Math.max(0.12, Math.min(1.38, camCtrl.phi + (e.clientY - camCtrl.lastY) * 0.0055));
+        camCtrl.lastX = e.clientX; camCtrl.lastY = e.clientY;
+      });
+      domEl.addEventListener('wheel', (e) => { e.preventDefault(); camCtrl.distance = Math.max(6, Math.min(52, camCtrl.distance + e.deltaY * 0.012)); }, { passive: false });
+
+      function updateCamera(dt) {
+        const sinY = Math.sin(vehicle.yaw), cosY = Math.cos(vehicle.yaw);
+        const baseY = harvester.position.y;
+        if (state.cameraMode === 'cab') {
+          const ex = vehicle.pos.x + sinY * 2.5, ez = vehicle.pos.z + cosY * 2.5;
+          camCtrl.desired.set(ex, baseY + 3.65, ez);
+          camCtrl.target.set(ex + sinY * 14, baseY + 1.75, ez + cosY * 14);
+        } else if (state.cameraMode === 'header') {
+          camCtrl.desired.set(vehicle.pos.x + sinY * 8.6 + cosY * 5.2, baseY + 2.8, vehicle.pos.z + cosY * 8.6 - sinY * 5.2);
+          camCtrl.target.set(vehicle.pos.x + sinY * 4.8, baseY + 1.0, vehicle.pos.z + cosY * 4.8);
+        } else if (state.cameraMode === 'top') {
+          camCtrl.desired.set(vehicle.pos.x, baseY + 44, vehicle.pos.z - 14);
+          camCtrl.target.set(vehicle.pos.x, baseY, vehicle.pos.z);
+        } else {
+          const fy = baseY + (state.exploded ? 2.6 : 2.1);
+          const r = state.exploded ? Math.max(camCtrl.distance, 18) : camCtrl.distance;
+          const oy = vehicle.yaw + camCtrl.theta;
+          camCtrl.target.set(vehicle.pos.x, fy, vehicle.pos.z);
+          camCtrl.desired.set(
+            vehicle.pos.x + Math.sin(oy) * Math.cos(camCtrl.phi) * r,
+            Math.max(baseY + 1.4, fy + Math.sin(camCtrl.phi) * r),
+            vehicle.pos.z + Math.cos(oy) * Math.cos(camCtrl.phi) * r
+          );
+        }
+        camera.position.lerp(camCtrl.desired, Math.min(1, dt * 7));
+        camera.lookAt(camCtrl.target);
+      }
+
+      // HUD 绑定
+      const elToast = document.getElementById('toast');
+      let toastTimer = null;
+      const showToast = (msg) => {
+        elToast.textContent = msg; elToast.classList.add('show');
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => elToast.classList.remove('show'), 2200);
+      };
+
+      const btnAuto = document.getElementById('btn-auto');
+      const btnManual = document.getElementById('btn-manual');
+      const btnPause = document.getElementById('btn-pause');
+      const btnHeader = document.getElementById('btn-header');
+      const btnAuger = document.getElementById('btn-auger');
+      const btnExplode = document.getElementById('btn-explode');
+      const btnLights = document.getElementById('btn-lights');
+      const btnToon = document.getElementById('btn-toon');
+      const btnPcg = document.getElementById('btn-pcg');
+      const btnReset = document.getElementById('btn-reset');
+      const btnAudio = document.getElementById('btn-audio');
+
+      function syncButtons() {
+        btnAuto.classList.toggle('active', state.mode === 'auto');
+        btnManual.classList.toggle('active', state.mode === 'manual');
+        btnPause.classList.toggle('warn-active', state.paused);
+        btnPause.textContent = state.paused ? '▶ 继续' : '⏸ 暂停';
+        btnHeader.classList.toggle('active', state.headerActive);
+        btnAuger.classList.toggle('warn-active', state.augerDeployed);
+        btnExplode.classList.toggle('warn-active', state.exploded);
+        btnLights.classList.toggle('warn-active', state.forceLightsOn);
+        btnToon.classList.toggle('cyan-active', state.toonMode);
+        btnAudio.classList.toggle('active', state.audioEnabled);
+        btnAudio.textContent = state.audioEnabled ? '🔊 音效开' : '🔇 音效';
+        document.getElementById('status-dot').classList.toggle('paused', state.paused);
+        const mb = document.getElementById('mode-badge');
+        mb.textContent = state.paused ? '已暂停' : (state.mode === 'auto' ? '自动收割' : '手动驾驶');
+        mb.classList.toggle('manual', state.mode === 'manual');
+        document.getElementById('manual-pad').classList.toggle('visible', state.mode === 'manual');
+      }
+
+      btnAuto.addEventListener('click', () => { state.mode = 'auto'; state.paused = false; state.exploded = false; syncButtons(); showToast('已切换自动巡航收割'); });
+      btnManual.addEventListener('click', () => { state.mode = 'manual'; state.paused = false; state.exploded = false; syncButtons(); showToast('已切换手动驾驶（WASD / 方向键）'); });
+      btnPause.addEventListener('click', () => { state.paused = !state.paused; syncButtons(); });
+      btnHeader.addEventListener('click', () => { state.headerActive = !state.headerActive; syncButtons(); });
+      btnAuger.addEventListener('click', () => { state.augerDeployed = !state.augerDeployed; syncButtons(); });
+      btnExplode.addEventListener('click', () => { state.exploded = !state.exploded; state.paused = state.exploded; syncButtons(); showToast(state.exploded ? '已展开 7 大机械总成' : '已重新组装'); });
+      btnLights.addEventListener('click', () => { state.forceLightsOn = !state.forceLightsOn; syncButtons(); showToast(state.forceLightsOn ? 'MegaLights 作业灯已强制点亮' : '作业灯恢复随昼夜自动控制'); });
+      btnToon.addEventListener('click', () => { state.toonMode = !state.toonMode; substrate.setToonMode(state.toonMode); syncButtons(); showToast(state.toonMode ? '已切换 UE 5.8 Substrate Toon 卡通渲染' : '已切回 Substrate 写实多层 PBR'); });
+      btnPcg.addEventListener('click', () => {
+        state.pcgSeed = Math.floor(Math.random() * 900000) + 100000;
+        const s = pcgWorld.regenerate(state.pcgSeed);
+        showToast(`PCG 农场已重绘（Seed ${s.seed} · ${s.treeCount} 棵树 · ${s.baleCount} 个草捆）`);
+      });
+      btnReset.addEventListener('click', () => { naniteWheat.reset(); resetHarvester(); showToast('麦田已重置，收割机已归位'); });
+      btnAudio.addEventListener('click', () => { initAudio(); if (audioCtx?.state === 'suspended') audioCtx.resume(); state.audioEnabled = !state.audioEnabled; syncButtons(); });
+
+      document.getElementById('time-slider').addEventListener('input', (e) => { state.timeOfDay = parseFloat(e.target.value); });
+      document.getElementById('wind-slider').addEventListener('input', (e) => { state.windStrength = parseFloat(e.target.value); });
+      document.querySelectorAll('[data-cam]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.cameraMode = btn.getAttribute('data-cam');
+          document.querySelectorAll('[data-cam]').forEach((b) => b.classList.remove('active'));
+          btn.classList.add('active');
+        });
+      });
+
+      window.addEventListener('keydown', (e) => {
+        const k = e.key.toLowerCase();
+        if (k === 'w' || e.key === 'ArrowUp') keys.up = true;
+        if (k === 's' || e.key === 'ArrowDown') keys.down = true;
+        if (k === 'a' || e.key === 'ArrowLeft') keys.left = true;
+        if (k === 'd' || e.key === 'ArrowRight') keys.right = true;
+        if (k === ' ') { e.preventDefault(); state.paused = !state.paused; syncButtons(); }
+      });
+      window.addEventListener('keyup', (e) => {
+        const k = e.key.toLowerCase();
+        if (k === 'w' || e.key === 'ArrowUp') keys.up = false;
+        if (k === 's' || e.key === 'ArrowDown') keys.down = false;
+        if (k === 'a' || e.key === 'ArrowLeft') keys.left = false;
+        if (k === 'd' || e.key === 'ArrowRight') keys.right = false;
+      });
+      document.querySelectorAll('.pad-btn').forEach((btn) => {
+        const dirKey = btn.getAttribute('data-key');
+        const setK = (v) => { keys[dirKey] = v; btn.classList.toggle('pressed', v); };
+        btn.addEventListener('pointerdown', (e) => { e.preventDefault(); setK(true); });
+        btn.addEventListener('pointerup', () => setK(false));
+        btn.addEventListener('pointerleave', () => setK(false));
+      });
+      window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+      });
+
+      syncButtons();
+      loadingOverlay.classList.add('hidden');
+
+      const headerWorldPos = new THREE.Vector3();
+      const rearWorldPos = new THREE.Vector3();
+      const exhaustWorldPos = new THREE.Vector3();
+      const augerTipWorldPos = new THREE.Vector3();
+
+      let lastTime = performance.now(), animTime = 0, uiAccum = 0, smokeAccum = 0, fpsFrames = 0, fpsAccum = 0;
+
+      function animate(now) {
+        const dt = Math.min(0.05, (now - lastTime) / 1000);
+        lastTime = now; animTime += dt;
+
+        fpsFrames++; fpsAccum += dt;
+        if (fpsAccum >= 0.5) {
+          fpsBadge.textContent = Math.round(fpsFrames / fpsAccum) + ' FPS';
+          fpsFrames = 0; fpsAccum = 0;
+        }
+
+        state.headerLift += ((state.headerActive ? 0 : 1) - state.headerLift) * Math.min(1, dt * 4.5);
+        state.augerAngle += ((state.augerDeployed ? 1 : 0) - state.augerAngle) * Math.min(1, dt * 3.5);
+        state.explodeFactor += ((state.exploded ? 1 : 0) - state.explodeFactor) * Math.min(1, dt * 4.2);
+
+        assemblies.forEach((a) => a.group.position.lerpVectors(a.basePos, a.explodeOffset, state.explodeFactor));
+        headerLiftGroup.position.y = 0.58 + state.headerLift * 0.95;
+        feederPivot.rotation.x = -state.headerLift * 0.34;
+        augerPivot.rotation.y = -state.augerAngle * (Math.PI * 0.52);
+
+        const fillRatio = state.grainFill / 100;
+        grainPile.scale.y = 0.08 + fillRatio * 1.15;
+        grainPile.position.y = 3.45 + fillRatio * 0.36;
+
+        let cutNow = 0;
+        if (!state.paused && state.explodeFactor < 0.15) {
+          const maxSpd = 4.6;
+          if (state.mode === 'auto') {
+            const wp = autoWaypoints[wpIdx];
+            const dx = wp.x - vehicle.pos.x, dz = wp.z - vehicle.pos.z;
+            if (Math.hypot(dx, dz) < 2.2) wpIdx = (wpIdx + 1) % autoWaypoints.length;
+            let diff = Math.atan2(dx, dz) - vehicle.yaw;
+            while (diff > Math.PI) diff -= Math.PI * 2;
+            while (diff < -Math.PI) diff += Math.PI * 2;
+            vehicle.steer = Math.max(-0.55, Math.min(0.55, diff * 1.5));
+            vehicle.speed += (maxSpd * Math.max(0.45, 1 - Math.abs(diff) * 0.55) - vehicle.speed) * Math.min(1, dt * 3.5);
+            vehicle.yaw += vehicle.steer * (vehicle.speed * 0.28) * dt;
+          } else {
+            const accel = (keys.up ? 1 : 0) - (keys.down ? 1 : 0);
+            vehicle.speed += (accel * (accel >= 0 ? maxSpd : maxSpd * 0.55) - vehicle.speed) * Math.min(1, dt * 4.5);
+            const si = (keys.left ? 1 : 0) - (keys.right ? 1 : 0);
+            vehicle.steer += (si * 0.52 - vehicle.steer) * Math.min(1, dt * 7);
+            if (Math.abs(vehicle.speed) > 0.08) vehicle.yaw += vehicle.steer * Math.abs(vehicle.speed) * 0.24 * (vehicle.speed >= 0 ? 1 : -1) * dt;
+          }
+
+          vehicle.pos.x = Math.max(-54, Math.min(54, vehicle.pos.x + Math.sin(vehicle.yaw) * vehicle.speed * dt));
+          vehicle.pos.z = Math.max(-54, Math.min(54, vehicle.pos.z + Math.cos(vehicle.yaw) * vehicle.speed * dt));
+
+          const fRot = (vehicle.speed * dt) / 1.05, rRot = (vehicle.speed * dt) / 0.72;
+          wheelFL.rotation.x += fRot; wheelFR.rotation.x += fRot;
+          wheelRL.rotation.x += rRot; wheelRR.rotation.x += rRot;
+          steerPivotRL.rotation.y = -vehicle.steer * 0.65; steerPivotRR.rotation.y = -vehicle.steer * 0.65;
+
+          if (state.headerActive) {
+            pickupReel.rotation.x += dt * 3.8;
+            intakeAuger.rotation.x += dt * 6.2;
+            cutterBar.position.x = Math.sin(animTime * 42) * 0.095;
+            spreaderL.rotation.y += dt * 14; spreaderR.rotation.y -= dt * 14;
+          }
+
+          const sinY = Math.sin(vehicle.yaw), cosY = Math.cos(vehicle.yaw);
+          headerWorldPos.set(vehicle.pos.x + sinY * 5.15, getTerrainHeight(vehicle.pos.x + sinY * 5.15, vehicle.pos.z + cosY * 5.15), vehicle.pos.z + cosY * 5.15);
+          cutNow = naniteWheat.harvestAtHeader(headerWorldPos, vehicle.yaw, HEADER_WIDTH, state.headerActive && state.headerLift < 0.35);
+
+          if (cutNow > 0) {
+            state.grainFill = Math.min(100, state.grainFill + cutNow * 0.025);
+            state.dirtLevel = Math.min(1.0, state.dirtLevel + cutNow * 0.00028);
+            rearWorldPos.set(vehicle.pos.x - sinY * 4.1, harvester.position.y + 1.25, vehicle.pos.z - cosY * 4.1);
+            dropWindrow(rearWorldPos, vehicle.yaw);
+            for (let p = 0; p < Math.min(6, cutNow); p++) {
+              chaosPhysics.emitChaff(
+                rearWorldPos.x + (Math.random() - 0.5) * 1.4, rearWorldPos.y, rearWorldPos.z + (Math.random() - 0.5) * 1.4,
+                -sinY * (2.2 + Math.random() * 2) + (Math.random() - 0.5) * 3.5, 1.2 + Math.random() * 1.8, -cosY * (2.2 + Math.random() * 2) + (Math.random() - 0.5) * 3.5, 1.1
+              );
+            }
+          }
+
+          smokeAccum += dt;
+          if (smokeAccum > 0.14) {
+            smokeAccum = 0;
+            exhaustTip.getWorldPosition(exhaustWorldPos);
+            chaosPhysics.emitSmoke(exhaustWorldPos.x, exhaustWorldPos.y + 0.15, exhaustWorldPos.z, (Math.random() - 0.5) * 0.5, 2.2, (Math.random() - 0.5) * 0.5, 1.5);
+          }
+        } else {
+          vehicle.speed *= 0.88;
+        }
+
+        if (state.augerAngle > 0.78 && state.grainFill > 0.1 && state.explodeFactor < 0.2) {
+          augerTipMarker.getWorldPosition(augerTipWorldPos);
+          for (let g = 0; g < 4; g++) {
+            chaosPhysics.emitGrain(augerTipWorldPos.x, augerTipWorldPos.y, augerTipWorldPos.z, (Math.random() - 0.5) * 0.45, -1.5, (Math.random() - 0.5) * 0.45, 1.2);
+          }
+          state.grainFill = Math.max(0, state.grainFill - dt * 7.5);
+        }
+
+        // Chaos 四轮弹簧阻尼悬挂贴合 3D 地形
+        const susp = chaosPhysics.computeSuspension(vehicle.pos, vehicle.yaw, vehicle.speed, vehicle.steer, dt);
+        const vib = state.paused ? 0 : Math.sin(animTime * 48) * 0.008;
+        harvester.position.set(vehicle.pos.x, susp.y + vib, vehicle.pos.z);
+        harvester.rotation.order = 'YXZ';
+        harvester.rotation.set(susp.pitch, vehicle.yaw, susp.roll);
+
+        // 更新 4 大 UE5 模块
+        lighting.update(dt, state.timeOfDay, harvester.position, vehicle.yaw, state.paused, state.forceLightsOn);
+        const lStats = lighting.getStats();
+        substrate.update(dt, state.dirtLevel, Math.abs(Math.sin(animTime * 6.5)), lStats.lightsActive);
+        naniteWheat.update(camera, { windStrength: state.windStrength, harvesterPos: headerWorldPos });
+        chaosPhysics.updateParticles(dt);
+        updateAudio(Math.abs(vehicle.speed), cutNow > 0);
+        updateCamera(dt);
+
+        uiAccum += dt;
+        if (uiAccum >= 0.12) {
+          uiAccum = 0;
+          const nStats = naniteWheat.getStats();
+          const cStats = chaosPhysics.getStats();
+          const pStats = pcgWorld.getStats();
+          timeBadge.textContent = lStats.timeLabel;
+          document.getElementById('val-speed').textContent = (Math.abs(vehicle.speed) * 2.1).toFixed(1) + ' km/h';
+          document.getElementById('val-stalks').textContent = nStats.harvestedCount.toLocaleString();
+          document.getElementById('val-dirt').textContent = Math.round(state.dirtLevel * 100) + '%';
+
+          const hPct = Math.min(100, (nStats.harvestedCount / nStats.totalStalks) * 100);
+          document.getElementById('bar-harvest').style.width = hPct.toFixed(1) + '%';
+          document.getElementById('pct-harvest').textContent = Math.round(hPct) + '%';
+          document.getElementById('bar-grain').style.width = state.grainFill.toFixed(1) + '%';
+          document.getElementById('pct-grain').textContent = Math.round(state.grainFill) + '%';
+
+          document.getElementById('diag-lod').textContent = `${(nStats.lodHigh / 1000).toFixed(1)}k/${(nStats.lodMed / 1000).toFixed(1)}k/${(nStats.lodLow / 1000).toFixed(1)}k`;
+          document.getElementById('diag-lights').textContent = `${lStats.activeLightCount} 盏`;
+          document.getElementById('diag-susp').textContent = `${cStats.pitchDeg}° / ${cStats.rollDeg}°`;
+          document.getElementById('diag-pcg').textContent = `#${pStats.seed} (${pStats.treeCount}树)`;
+        }
+
+        renderer.render(scene, camera);
+      }
+
+      renderer.setAnimationLoop(animate);
+    }
+
+    bootstrap();
+  </script>
+</body>
+</html>
